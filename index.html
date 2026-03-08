@@ -10,6 +10,7 @@
   <script src="https://unpkg.com/react@18/umd/react.development.js" crossorigin></script>
   <script src="https://unpkg.com/react-dom@18/umd/react-dom.development.js" crossorigin></script>
   <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/heic2any@0.0.4/dist/heic2any.min.js"></script>
   <script src="https://cdn.tailwindcss.com"></script>
   <style>
     *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
@@ -218,7 +219,7 @@
       * { -webkit-print-color-adjust:exact; print-color-adjust:exact; }
       html,body { background:#fff !important; color:#111 !important; }
       .no-print { display:none !important; }
-      .glass,.result-card { background:#fff !important; border:1px solid #ddd !important; box-shadow:none !important; backdrop-filter:none !important; -webkit-backdrop-filter:none !important; }
+      .glass,.result-card { background:#fff !important; border:1px solid #ddd !important; box-shadow:none !important; -webkit-backdrop-filter:none !important; backdrop-filter:none !important; }
       .print-avoid { break-inside:avoid; }
     }
   </style>
@@ -227,6 +228,7 @@
   <div id="root"></div>
 
   <script type="text/babel">
+    // @ts-nocheck
     const { useState, useCallback, useRef } = React;
 
     /* ─── CONFIG ──────────────────────────────────────────────────────── */
@@ -407,6 +409,45 @@
       </svg>
     );
 
+    /* ─── PREVIEW IMAGE (handles unsupported formats like HEIC) ─────── */
+    function PreviewImg({ src, fallbackSrc, alt, style }) {
+      const [status, setStatus] = React.useState("loading"); // loading | loaded | error
+      const imgRef = React.useRef(null);
+      const ext = alt ? alt.split('.').pop().toUpperCase() : "IMG";
+
+      // Reset when src changes
+      React.useEffect(() => { setStatus("loading"); }, [src]);
+
+      const handleError = () => {
+        if (status === "loading" && fallbackSrc && imgRef.current) {
+          imgRef.current.src = fallbackSrc;
+          setStatus("error");
+        } else {
+          setStatus("error");
+        }
+      };
+
+      return (
+        <div style={{ ...style, position:"relative", overflow:"hidden" }}>
+          <img
+            ref={imgRef}
+            src={src}
+            alt={alt || ""}
+            style={{ width:"100%", height:"100%", objectFit: style?.objectFit || "cover", display: status === "error" && !fallbackSrc ? "none" : "block" }}
+            onLoad={() => setStatus("loaded")}
+            onError={handleError}
+          />
+          {status === "error" && (
+            <div style={{ position:"absolute", inset:0, background:"linear-gradient(135deg,#1e293b,#0f172a)", display:"flex", flexDirection:"column", alignItems:"center", justifyContent:"center", gap:6 }}>
+              <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="rgba(148,163,184,.35)" strokeWidth="1.5" strokeLinecap="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
+              <span style={{ fontSize:9.5, fontWeight:700, color:"rgba(148,163,184,.4)", letterSpacing:"0.07em" }}>{ext}</span>
+              <span style={{ fontSize:8.5, color:"rgba(100,116,139,.4)" }}>Preview unavailable</span>
+            </div>
+          )}
+        </div>
+      );
+    }
+
     /* ─── SCORE RING ──────────────────────────────────────────────────── */
     function ScoreRing({ score }) {
       const r = 42, circ = 2 * Math.PI * r;
@@ -447,8 +488,8 @@
           </div>
           <div style={{ display:"grid", gridTemplateColumns:"minmax(260px,340px) 1fr", gap:16, alignItems:"start" }}>
             <div className="glass result-card" style={{ borderRadius:20, overflow:"hidden", boxShadow:"0 8px 40px rgba(0,0,0,.4)" }}>
-              {img?.b64 ? (
-                <img src={img.b64} alt={img.name} style={{ width:"100%", height:200, objectFit:"cover", display:"block" }} />
+              {(img?.b64 || img?.previewUrl) ? (
+                <PreviewImg src={img.b64 || img.previewUrl} fallbackSrc={img.previewUrl || img.b64} alt={img.name} style={{ width:"100%", height:200, objectFit:"cover", display:"block" }} />
               ) : (
                 <div style={{ height:160, background:"linear-gradient(135deg,#1e293b,#0f172a)", display:"flex", alignItems:"center", justifyContent:"center" }}>
                   <span style={{ color:"rgba(100,116,139,.4)", fontSize:13 }}>Demo Image {index+1}</span>
@@ -493,34 +534,80 @@
       const [demoMode, setDemoMode]         = useState(false);
       const [isDragging, setIsDragging]     = useState(false);
       const [loadingStep, setLoadingStep]   = useState({ current:0, total:0, stage:"perImage" });
+      const [pdfLoading, setPdfLoading]     = useState(false);
       const fileRef = useRef(null);
 
-      /* ── add files ── */
-      const addFiles = useCallback((files) => {
-        const valid = Array.from(files).filter(f => f.type.startsWith("image/"));
+      /* ── detect HEIC content regardless of file extension ── */
+      const isHeicContent = (arrayBuffer) => {
+        const view = new Uint8Array(arrayBuffer);
+        if (view.length < 12) return false;
+        const ftyp = String.fromCharCode(view[4], view[5], view[6], view[7]);
+        if (ftyp !== 'ftyp') return false;
+        const brand = String.fromCharCode(view[8], view[9], view[10], view[11]);
+        return ['heic','heix','mif1','msf1','hevc','hevx'].includes(brand);
+      };
+
+      /* ── add files (with HEIC auto-conversion) ── */
+      const ACCEPTED_EXTS = /\.(jpe?g|png|webp|gif|bmp|heic|heif|tiff?|avif)$/i;
+      const addFiles = useCallback(async (files) => {
+        const valid = Array.from(files).filter(f =>
+          f.type.startsWith("image/") || ACCEPTED_EXTS.test(f.name)
+        );
         if (!valid.length) return;
         setError(null);
-        valid.forEach(file => {
+        for (const file of valid) {
           const id = `img_${Date.now()}_${Math.random().toString(36).slice(2)}`;
-          const reader = new FileReader();
-          reader.onloadend = () => setImages(prev => [...prev, { id, file, b64: reader.result, name: file.name }]);
-          reader.readAsDataURL(file);
-        });
+
+          // Check if file content is actually HEIC (even if extension says .png/.jpg)
+          const arrBuf = await file.arrayBuffer();
+          const heic = isHeicContent(arrBuf);
+          let displayFile = file;
+
+          if (heic && window.heic2any) {
+            try {
+              displayFile = await heic2any({ blob: file, toType: "image/jpeg", quality: 0.85 });
+            } catch (err) {
+              console.warn("HEIC conversion failed, using original:", err);
+            }
+          }
+
+          const previewUrl = URL.createObjectURL(displayFile);
+
+          // Read BOTH: converted for preview b64, original for API
+          const readAsDataUrl = (blob) => new Promise(resolve => {
+            const r = new FileReader();
+            r.onloadend = () => resolve(r.result);
+            r.readAsDataURL(blob);
+          });
+
+          const displayB64 = await readAsDataUrl(displayFile);
+          const apiB64 = heic ? await readAsDataUrl(file) : displayB64;
+
+          setImages(prev => [...prev, { id, file, b64: displayB64, apiB64, previewUrl, name: file.name }]);
+        }
       }, []);
 
-      const removeImage = (id) => setImages(prev => prev.filter(im => im.id !== id));
+      const removeImage = (id) => setImages(prev => {
+        const tgt = prev.find(im => im.id === id);
+        if (tgt?.previewUrl) URL.revokeObjectURL(tgt.previewUrl);
+        return prev.filter(im => im.id !== id);
+      });
       const onDrop = useCallback((e) => { e.preventDefault(); setIsDragging(false); addFiles(e.dataTransfer.files); }, [addFiles]);
       const onDragOver = useCallback((e) => { e.preventDefault(); setIsDragging(true); }, []);
       const onDragLeave = useCallback(() => setIsDragging(false), []);
       const onFileChange = useCallback((e) => { addFiles(e.target.files); if (fileRef.current) fileRef.current.value = ""; }, [addFiles]);
 
       /* ── reset ── */
-      const reset = () => { setPhase("idle"); setImages([]); setResults([]); setCombined(null); setError(null); setLoadingStep({ current:0,total:0,stage:"perImage" }); };
+      const reset = () => {
+        setImages(prev => { prev.forEach(im => { if (im.previewUrl) URL.revokeObjectURL(im.previewUrl); }); return []; });
+        setPhase("idle"); setResults([]); setCombined(null); setError(null); setLoadingStep({ current:0,total:0,stage:"perImage" });
+      };
 
       /* ── call Gemini for one image ── */
       const analyzeImage = async (img) => {
+        const apiData = (img.apiB64 || img.b64).split(",")[1];
         const payload = {
-          contents: [{ parts: [{ text: PER_IMAGE_PROMPT }, { inline_data: { mime_type: img.file.type, data: img.b64.split(",")[1] } }] }],
+          contents: [{ parts: [{ text: PER_IMAGE_PROMPT }, { inline_data: { mime_type: img.file.type || "image/jpeg", data: apiData } }] }],
           generationConfig: { temperature: 0.15 }
         };
         const res = await fetch(GEMINI_URL, { method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify(payload) });
@@ -571,9 +658,11 @@
             await new Promise(r => setTimeout(r, 1100));
             setResults(prev => [...prev, { imageId: demoImgs[i]?.id ?? `demo${i}`, imageIndex: i, data: MOCK_PER_IMAGE[i], error: null }]);
           }
-          setLoadingStep({ current: 0, total: n, stage: "combining" });
-          await new Promise(r => setTimeout(r, 1000));
-          setCombined(MOCK_COMBINED);
+          if (n > 1) {
+            setLoadingStep({ current: 0, total: n, stage: "combining" });
+            await new Promise(r => setTimeout(r, 1000));
+            setCombined(MOCK_COMBINED);
+          }
           setPhase("results");
           return;
         }
@@ -592,7 +681,9 @@
         }
 
         const successful = perResults.filter(r => r.data).map(r => r.data);
-        if (successful.length > 0) {
+        if (successful.length === 0) {
+          setError("All image analyses failed. Please check your API key or enable Demo Mode.");
+        } else if (successful.length > 1) {
           setLoadingStep({ current: 0, total: images.length, stage: "combining" });
           try {
             const combined = await generateCombined(successful);
@@ -600,14 +691,326 @@
           } catch (e) {
             setCombined({ error: e.message });
           }
-        } else {
-          setError("All image analyses failed. Please check your API key or enable Demo Mode.");
         }
         setPhase("results");
       };
 
       const canGenerate = images.length > 0 || demoMode;
       const currentLoadingImg = loadingStep.stage === "perImage" && images.length > 0 ? images[loadingStep.current - 1] : null;
+
+      /* ── generate PDF — direct jsPDF (no html2canvas) ── */
+      const loadJsPDF = () => new Promise((resolve, reject) => {
+        if (window.jspdf) { resolve(window.jspdf); return; }
+        const s = document.createElement("script");
+        s.src = "https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.2/jspdf.umd.min.js";
+        s.onload = () => resolve(window.jspdf);
+        s.onerror = () => reject(new Error("Failed to load jsPDF"));
+        document.head.appendChild(s);
+      });
+
+      const getImgDims = (src) => new Promise((resolve) => {
+        const i = new Image();
+        i.onload = () => resolve({ w: i.naturalWidth, h: i.naturalHeight });
+        i.onerror = () => resolve(null);
+        i.src = src;
+      });
+
+      const generatePDF = async () => {
+        setPdfLoading(true);
+        try {
+          const { jsPDF } = await loadJsPDF();
+          const doc = new jsPDF({ unit: "mm", format: "a4" });
+
+          /* ── constants ── */
+          const PW = 210, PH = 297;
+          const ML = 18, MR = 18, MT = 16, MB = 20;
+          const CW = PW - ML - MR; // 174
+          let y = MT;
+          const hex = h => [parseInt(h.slice(1,3),16), parseInt(h.slice(3,5),16), parseInt(h.slice(5,7),16)];
+          const ensure = (need) => { if (y + need > PH - MB) { doc.addPage(); y = MT; } };
+
+          const date = new Date().toLocaleDateString("en-GB", { day:"numeric", month:"long", year:"numeric" });
+          const timeStr = new Date().toLocaleTimeString("en-GB", { hour:"2-digit", minute:"2-digit" });
+          const refId = "TRG-" + Date.now().toString(36).toUpperCase().slice(-6);
+
+          /* ════════════════════ HEADER ════════════════════ */
+          doc.setFontSize(20); doc.setFont("helvetica","bold"); doc.setTextColor(...hex("#1e3a8a"));
+          doc.text("Taurgo AI Assist", ML, y + 6);
+          doc.setFontSize(7); doc.setFont("helvetica","normal"); doc.setTextColor(...hex("#64748b"));
+          doc.text("RICS PROPERTY CONDITION REPORT", ML, y + 11);
+
+          doc.setFontSize(12); doc.setFont("helvetica","bold"); doc.setTextColor(...hex("#1e293b"));
+          doc.text("Property Condition Report", PW - MR, y + 4, { align:"right" });
+          doc.setFontSize(9); doc.setFont("helvetica","normal"); doc.setTextColor(...hex("#64748b"));
+          doc.text(date + " at " + timeStr, PW - MR, y + 9, { align:"right" });
+          doc.setFontSize(8);
+          doc.text("Ref: " + refId + "  |  AI-Generated  |  RICS-Aligned", PW - MR, y + 13, { align:"right" });
+          y += 17;
+          doc.setDrawColor(...hex("#1e3a8a")); doc.setLineWidth(0.8);
+          doc.line(ML, y, PW - MR, y);
+          y += 7;
+
+          /* ════════════════════ INFO BAR ════════════════════ */
+          const cellW = CW / 4, barH = 14;
+          const infoData = [
+            { l:"IMAGES ANALYSED", v: String(results.length) },
+            { l:"DEFECTS FOUND",   v: String(results.filter(r=>r.data).length) },
+            { l:"MOST SEVERE",     v: (()=>{ const ls=results.filter(r=>r.data).map(r=>parseInt(r.data["Severity Level"])||1); const m=Math.max(...ls,1); return m===3?"Urgent":m===2?"Repair":"Monitor"; })() },
+            { l:"REPORT DATE",     v: date }
+          ];
+          doc.setFillColor(...hex("#f8fafc")); doc.setDrawColor(...hex("#e2e8f0")); doc.setLineWidth(0.3);
+          doc.roundedRect(ML, y, CW, barH, 2, 2, "FD");
+          infoData.forEach((d, i) => {
+            const cx = ML + i * cellW;
+            if (i > 0) { doc.setDrawColor(...hex("#e2e8f0")); doc.line(cx, y+2, cx, y+barH-2); }
+            doc.setFontSize(5.5); doc.setFont("helvetica","bold"); doc.setTextColor(...hex("#94a3b8"));
+            doc.text(d.l, cx + 6, y + 5);
+            doc.setFontSize(11); doc.setFont("helvetica","bold"); doc.setTextColor(...hex("#1e293b"));
+            doc.text(d.v, cx + 6, y + 11);
+          });
+          y += barH + 7;
+
+          /* ════════════════════ DIVIDER ════════════════════ */
+          doc.setDrawColor(...hex("#e2e8f0")); doc.setLineWidth(0.3);
+          const divTxt = "INDIVIDUAL IMAGE ASSESSMENTS";
+          doc.setFontSize(6); doc.setFont("helvetica","bold"); doc.setTextColor(...hex("#94a3b8"));
+          const dw = doc.getTextWidth(divTxt);
+          const mid = ML + CW / 2;
+          doc.line(ML, y, mid - dw/2 - 4, y);
+          doc.line(mid + dw/2 + 4, y, PW - MR, y);
+          doc.text(divTxt, mid, y + 0.8, { align:"center" });
+          y += 8;
+
+          /* ════════════════════ PER-IMAGE CARDS ════════════════════ */
+          const sevMeta = {
+            "1":{ bg:"#f0fdf4", border:"#86efac", text:"#166534", label:"Score 1 — Monitor", dot:"#22c55e" },
+            "2":{ bg:"#fffbeb", border:"#fcd34d", text:"#92400e", label:"Score 2 — Repair Needed", dot:"#f59e0b" },
+            "3":{ bg:"#fef2f2", border:"#fca5a5", text:"#991b1b", label:"Score 3 — Urgent", dot:"#ef4444" }
+          };
+
+          for (let i = 0; i < results.length; i++) {
+            const r = results[i];
+            if (!r.data) {
+              ensure(12);
+              doc.setFillColor(...hex("#fef2f2")); doc.setDrawColor(...hex("#fca5a5")); doc.setLineWidth(0.3);
+              doc.roundedRect(ML, y, CW, 10, 2, 2, "FD");
+              doc.setFontSize(9); doc.setFont("helvetica","normal"); doc.setTextColor(...hex("#991b1b"));
+              doc.text("Image " + (i+1) + " — Analysis failed: " + (r.error||"Unknown"), ML+6, y+6.5);
+              y += 14; continue;
+            }
+
+            const img = images.find(im => im.id === r.imageId);
+            const sev = String(r.data["Severity Level"]||"1");
+            const sc = sevMeta[sev] || sevMeta["1"];
+
+            /* estimate card height to decide page break */
+            doc.setFontSize(9);
+            const obsLines  = doc.splitTextToSize(r.data["Observation"]||"—", CW-18);
+            const cauLines  = doc.splitTextToSize(r.data["Likely Cause"]||"—", CW-18);
+            const actLines  = doc.splitTextToSize(r.data["Recommended Action"]||"—", CW-18);
+            const textH = (obsLines.length + cauLines.length + actLines.length) * 4 + 36;
+            const imgH = img?.b64 ? 48 : 0;
+            const estH = 12 + imgH + 10 + textH;
+            if (y + Math.min(estH, 120) > PH - MB) { doc.addPage(); y = MT; }
+
+            const cardTop = y;
+
+            /* card header band */
+            doc.setFillColor(...hex("#1e3a8a"));
+            doc.roundedRect(ML, y, CW, 10, 2, 2, "F");
+            doc.rect(ML, y+5, CW, 5, "F"); // square bottom corners
+            /* number badge */
+            doc.setFillColor(...hex("#3b5dbd"));
+            doc.roundedRect(ML+5, y+2, 7, 6, 1, 1, "F");
+            doc.setFontSize(9); doc.setFont("helvetica","bold"); doc.setTextColor(255,255,255);
+            doc.text(String(i+1), ML+8.5, y+6.2, { align:"center" });
+            /* title */
+            doc.setFontSize(11); doc.setFont("helvetica","bold"); doc.setTextColor(255,255,255);
+            const ttl = "Image "+(i+1)+(img?" — "+img.name:"");
+            doc.text(ttl.length > 60 ? ttl.slice(0,57)+"..." : ttl, ML+16, y+6.5);
+            y += 12;
+
+            /* image */
+            if (img?.b64) {
+              try {
+                const dims = await getImgDims(img.b64);
+                const maxW = CW - 10, maxH = 45;
+                let iw = maxW, ih = dims ? (dims.h/dims.w)*iw : 30;
+                if (ih > maxH) { ih = maxH; iw = dims ? (dims.w/dims.h)*ih : maxW; }
+                const fmt = img.b64.includes("image/png") ? "PNG" : "JPEG";
+                doc.addImage(img.b64, fmt, ML + (CW-iw)/2, y, iw, ih, undefined, "MEDIUM");
+                y += ih + 3;
+              } catch(e) {
+                doc.setFillColor(...hex("#f8fafc")); doc.setDrawColor(...hex("#e2e8f0")); doc.setLineWidth(0.3);
+                doc.roundedRect(ML+4, y, CW-8, 12, 2, 2, "FD");
+                doc.setFontSize(8); doc.setFont("helvetica","normal"); doc.setTextColor(...hex("#94a3b8"));
+                doc.text("Image could not be embedded", ML+CW/2, y+7.5, { align:"center" });
+                y += 15;
+              }
+            }
+
+            /* badges */
+            const cat = r.data["Defect Category"]||"Unknown";
+            doc.setFontSize(8); doc.setFont("helvetica","bold");
+            const catW = doc.getTextWidth(cat) + 8;
+            doc.setFillColor(...hex("#eff6ff")); doc.setDrawColor(...hex("#bfdbfe")); doc.setLineWidth(0.3);
+            doc.roundedRect(ML+5, y, catW, 6, 1.5, 1.5, "FD");
+            doc.setTextColor(...hex("#1d4ed8")); doc.text(cat, ML+9, y+4);
+
+            const sevLabel = sc.label;
+            doc.setFontSize(8);
+            const sevW = doc.getTextWidth(sevLabel) + 12;
+            doc.setFillColor(...hex(sc.bg)); doc.setDrawColor(...hex(sc.border));
+            doc.roundedRect(ML+5+catW+4, y, sevW, 6, 1.5, 1.5, "FD");
+            doc.setFillColor(...hex(sc.dot));
+            doc.circle(ML+5+catW+4+4, y+3, 1.2, "F");
+            doc.setTextColor(...hex(sc.text)); doc.text(sevLabel, ML+5+catW+4+7, y+4);
+            y += 10;
+
+            /* detail rows */
+            const details = [
+              { label:"OBSERVATION",          text: r.data["Observation"]||"—",          color:"#3b82f6" },
+              { label:"LIKELY CAUSE",         text: r.data["Likely Cause"]||"—",         color:"#8b5cf6" },
+              { label:"RECOMMENDED ACTION",   text: r.data["Recommended Action"]||"—",   color:"#10b981" }
+            ];
+            for (const d of details) {
+              doc.setFontSize(9);
+              const wLines = doc.splitTextToSize(d.text, CW - 18);
+              const bH = 5 + wLines.length * 4 + 2;
+              ensure(bH);
+
+              /* separator */
+              doc.setDrawColor(...hex("#f1f5f9")); doc.setLineWidth(0.15);
+              doc.line(ML+5, y, ML+CW-5, y);
+
+              /* left accent bar */
+              doc.setFillColor(...hex(d.color));
+              doc.rect(ML+5, y+0.5, 0.8, bH-1, "F");
+
+              /* label */
+              y += 4;
+              doc.setFontSize(5.5); doc.setFont("helvetica","bold"); doc.setTextColor(...hex("#94a3b8"));
+              doc.text(d.label, ML+9, y);
+
+              /* body text */
+              y += 3;
+              doc.setFontSize(9); doc.setFont("helvetica","normal"); doc.setTextColor(...hex("#334155"));
+              for (const ln of wLines) { doc.text(ln, ML+9, y); y += 4; }
+              y += 1;
+            }
+
+            /* card outline */
+            doc.setDrawColor(...hex("#e2e8f0")); doc.setLineWidth(0.3);
+            doc.roundedRect(ML, cardTop, CW, y - cardTop + 3, 2, 2, "S");
+            y += 8;
+          }
+
+          /* ════════════════════ COMBINED REPORT ════════════════════ */
+          if (results.length > 1 && combinedReport && !combinedReport.error) {
+            const score = combinedReport["Overall Score"] ?? 0;
+            const scoreColor = score >= 75 ? "#059669" : score >= 45 ? "#d97706" : "#dc2626";
+            const scoreBg   = score >= 75 ? "#f0fdf4" : score >= 45 ? "#fffbeb" : "#fef2f2";
+            const scoreLabel = score >= 75 ? "Good Condition" : score >= 45 ? "Moderate — Attention Needed" : "Poor — Urgent Action Required";
+            ensure(55);
+
+            const combTop = y;
+
+            /* header band */
+            doc.setFillColor(...hex("#0f172a"));
+            doc.roundedRect(ML, y, CW, 10, 2, 2, "F");
+            doc.rect(ML, y+5, CW, 5, "F");
+            doc.setFontSize(9); doc.setFont("helvetica","bold"); doc.setTextColor(255,255,255);
+            doc.text("COMBINED PROPERTY ASSESSMENT", ML+8, y+6.5);
+            y += 14;
+
+            /* score block */
+            const sbW = 35;
+            doc.setFillColor(...hex(scoreBg)); doc.setDrawColor(...hex("#e2e8f0")); doc.setLineWidth(0.3);
+            doc.roundedRect(ML+5, y, sbW, 18, 2, 2, "FD");
+            doc.setFontSize(24); doc.setFont("helvetica","bold"); doc.setTextColor(...hex(scoreColor));
+            doc.text(String(score), ML+5+sbW/2, y+11, { align:"center" });
+            doc.setFontSize(8); doc.setFont("helvetica","normal"); doc.setTextColor(...hex("#94a3b8"));
+            doc.text("/100", ML+5+sbW/2, y+15, { align:"center" });
+
+            doc.setFontSize(11); doc.setFont("helvetica","bold"); doc.setTextColor(...hex("#1e293b"));
+            doc.text("Overall Condition Score", ML+sbW+12, y+8);
+            doc.setFontSize(10); doc.setFont("helvetica","bold"); doc.setTextColor(...hex(scoreColor));
+            doc.text(scoreLabel, ML+sbW+12, y+14);
+            y += 22;
+
+            /* executive summary */
+            doc.setFontSize(5.5); doc.setFont("helvetica","bold"); doc.setTextColor(...hex("#94a3b8"));
+            doc.text("EXECUTIVE SUMMARY", ML+5, y); y += 4;
+            doc.setFontSize(9); doc.setFont("helvetica","normal"); doc.setTextColor(...hex("#334155"));
+            const sumLines = doc.splitTextToSize(combinedReport["Executive Summary"]||"", CW-10);
+            for (const ln of sumLines) { ensure(4); doc.text(ln, ML+5, y); y+=4; }
+            y += 4;
+
+            /* priority actions */
+            const actions = combinedReport["Priority Actions"] || [];
+            if (actions.length) {
+              doc.setFontSize(5.5); doc.setFont("helvetica","bold"); doc.setTextColor(...hex("#94a3b8"));
+              doc.text("PRIORITY ACTIONS", ML+5, y); y += 5;
+
+              actions.forEach((a, ai) => {
+                doc.setFontSize(9);
+                const aLines = doc.splitTextToSize(a, CW-24);
+                const aH = aLines.length * 4 + 4;
+                ensure(aH + 2);
+
+                doc.setFillColor(...hex("#f8fafc")); doc.setDrawColor(...hex("#f1f5f9")); doc.setLineWidth(0.2);
+                doc.roundedRect(ML+5, y-1, CW-10, aH, 1.5, 1.5, "FD");
+
+                doc.setFillColor(...hex("#1e3a8a"));
+                doc.circle(ML+10, y+2.3, 2.5, "F");
+                doc.setFontSize(7); doc.setFont("helvetica","bold"); doc.setTextColor(255,255,255);
+                doc.text(String(ai+1), ML+10, y+3.3, { align:"center" });
+
+                doc.setFontSize(9); doc.setFont("helvetica","normal"); doc.setTextColor(...hex("#334155"));
+                let ay = y + 3;
+                for (const ln of aLines) { doc.text(ln, ML+16, ay); ay += 4; }
+                y += aH + 2;
+              });
+            }
+            y += 2;
+
+            /* combined outline */
+            doc.setDrawColor(...hex("#e2e8f0")); doc.setLineWidth(0.3);
+            doc.roundedRect(ML, combTop, CW, y - combTop, 2, 2, "S");
+            y += 8;
+          }
+
+          /* ════════════════════ DISCLAIMER ════════════════════ */
+          ensure(22);
+          doc.setFillColor(...hex("#f8fafc")); doc.setDrawColor(...hex("#e2e8f0")); doc.setLineWidth(0.3);
+          doc.roundedRect(ML, y, CW, 18, 2, 2, "FD");
+          y += 4;
+          doc.setFontSize(5.5); doc.setFont("helvetica","bold"); doc.setTextColor(...hex("#94a3b8"));
+          doc.text("AI DISCLAIMER", ML+6, y); y += 3.5;
+          const discTxt = "This report is AI-generated for informational guidance only and does not constitute professional surveying advice. All findings must be independently verified by a qualified RICS-accredited surveyor before any remedial works are commissioned. Taurgo AI Assist accepts no liability for decisions made based on this report.";
+          doc.setFontSize(7.5); doc.setFont("helvetica","normal"); doc.setTextColor(...hex("#64748b"));
+          const dLines = doc.splitTextToSize(discTxt, CW-12);
+          for (const ln of dLines) { doc.text(ln, ML+6, y); y += 3.2; }
+
+          /* ════════════════════ FOOTER ════════════════════ */
+          y = Math.max(y + 5, PH - MB - 6);
+          doc.setDrawColor(...hex("#e2e8f0")); doc.setLineWidth(0.5);
+          doc.line(ML, y, PW-MR, y); y += 4;
+          doc.setFontSize(7); doc.setFont("helvetica","bold"); doc.setTextColor(...hex("#1e3a8a"));
+          doc.text("Taurgo AI Assist", ML, y);
+          doc.setFont("helvetica","normal"); doc.setTextColor(...hex("#94a3b8"));
+          doc.text(" · Intelligent Property Inspection", ML + doc.getTextWidth("Taurgo AI Assist"), y);
+          doc.setFontSize(7); doc.setTextColor(...hex("#cbd5e1"));
+          doc.text("Report " + refId + " · " + date, PW-MR, y, { align:"right" });
+
+          doc.save("taurgo-report-" + new Date().toISOString().slice(0,10) + ".pdf");
+        } catch(err) {
+          console.error("PDF generation failed:", err);
+          alert("PDF generation failed — please try again.");
+        } finally {
+          setPdfLoading(false);
+        }
+      };
 
       return (
         <div style={{
@@ -710,7 +1113,7 @@
                     <div className="thumb-strip">
                       {images.map(im => (
                         <div key={im.id} className="thumb">
-                          <img src={im.b64} alt={im.name} />
+                          <PreviewImg src={im.b64 || im.previewUrl} fallbackSrc={im.previewUrl || im.b64} alt={im.name} style={{ width:"100%", height:"100%", objectFit:"cover", display:"block" }} />
                           <button className="thumb-rm" onClick={e => { e.stopPropagation(); removeImage(im.id); }} title="Remove">✕</button>
                         </div>
                       ))}
@@ -808,7 +1211,7 @@
                 {/* Scanning image */}
                 <div style={{ position:"relative", display:"inline-block", borderRadius:22, overflow:"hidden", maxWidth:560, width:"100%" }} className="anim-glow">
                   {currentLoadingImg ? (
-                    <img src={currentLoadingImg.b64} alt="" style={{ width:"100%", maxHeight:400, objectFit:"cover", display:"block", filter:"brightness(.75) saturate(.8)" }} />
+                    <PreviewImg src={currentLoadingImg.b64 || currentLoadingImg.previewUrl} fallbackSrc={currentLoadingImg.previewUrl || currentLoadingImg.b64} alt={currentLoadingImg.name} style={{ width:"100%", height:340, objectFit:"cover", display:"block", filter:"brightness(.75) saturate(.8)" }} />
                   ) : (
                     <div style={{ width:"100%", height:320, background:"linear-gradient(135deg,#1e293b,#0f172a)", display:"flex", alignItems:"center", justifyContent:"center" }}>
                       {loadingStep.stage === "combining"
@@ -848,15 +1251,19 @@
                   </div>
                   <div style={{ display:"flex", gap:10, flexWrap:"wrap" }}>
                     <button
-                      onClick={() => window.print()}
-                      style={{ background:"rgba(59,130,246,.1)", border:"1px solid rgba(59,130,246,.28)", borderRadius:99, padding:"11px 22px", color:"rgba(147,197,253,.9)", fontSize:13.5, fontWeight:600, cursor:"pointer", display:"flex", alignItems:"center", gap:9, transition:"all .2s" }}
-                      onMouseOver={e => { e.currentTarget.style.background="rgba(59,130,246,.2)"; e.currentTarget.style.transform="translateY(-2px)"; }}
-                      onMouseOut={e => { e.currentTarget.style.background="rgba(59,130,246,.1)"; e.currentTarget.style.transform="translateY(0)"; }}
+                      onClick={generatePDF}
+                      disabled={pdfLoading}
+                      style={{ background:pdfLoading?"rgba(59,130,246,.05)":"rgba(59,130,246,.1)", border:"1px solid rgba(59,130,246,.28)", borderRadius:99, padding:"11px 22px", color:pdfLoading?"rgba(147,197,253,.5)":"rgba(147,197,253,.9)", fontSize:13.5, fontWeight:600, cursor:pdfLoading?"not-allowed":"pointer", display:"flex", alignItems:"center", gap:9, transition:"all .2s" }}
+                      onMouseOver={e => { if(!pdfLoading){ e.currentTarget.style.background="rgba(59,130,246,.2)"; e.currentTarget.style.transform="translateY(-2px)"; }}}
+                      onMouseOut={e => { e.currentTarget.style.background=pdfLoading?"rgba(59,130,246,.05)":"rgba(59,130,246,.1)"; e.currentTarget.style.transform="translateY(0)"; }}
                     >
-                      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
-                        <path d="M6 9V2h12v7"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect x="6" y="14" width="12" height="8"/>
-                      </svg>
-                      Download PDF
+                      {pdfLoading ? (
+                        <><Spinner size={15}/> Generating PDF…</>
+                      ) : (
+                        <><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                          <path d="M6 9V2h12v7"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect x="6" y="14" width="12" height="8"/>
+                        </svg> Download PDF</>
+                      )}
                     </button>
                     <button
                       onClick={reset}
@@ -893,7 +1300,7 @@
                 })}
 
                 {/* ── Combined report ── */}
-                {combinedReport && !combinedReport.error && (
+                {results.length > 1 && combinedReport && !combinedReport.error && (
                   <div style={{ marginTop:12 }}>
                     <div style={{ display:"flex", alignItems:"center", gap:10, marginBottom:22 }}>
                       <div style={{ flex:1, height:1, background:"rgba(255,255,255,.06)" }}/>
@@ -927,7 +1334,7 @@
                   </div>
                 )}
 
-                {combinedReport?.error && (
+                {results.length > 1 && combinedReport?.error && (
                   <div style={{ marginTop:12, background:"rgba(239,68,68,.07)", border:"1px solid rgba(239,68,68,.18)", borderRadius:14, padding:"14px 20px", color:"rgba(252,165,165,.8)", fontSize:13 }}>
                     Combined report failed: {combinedReport.error}
                   </div>
